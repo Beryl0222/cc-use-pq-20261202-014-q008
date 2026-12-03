@@ -38,7 +38,11 @@ function checkName(name: string): void {
 }
 
 function checkReport(report: Analysis): void {
-  const summary = hash({capture:report.captureHash,profile:report.profileHash,result:semanticResult(report.lanes)});
+  const summary = hash({
+    capture: report.captureHash,
+    profile: report.profileHash,
+    result: semanticResult(report.lanes, report.options.overlapResolution),
+  });
   if (report.version!==1 || report.analysisHash!==summary) {
     reject('archive','分析报告与记录的语义摘要不一致');
   }

@@ -14,13 +14,14 @@ type Probe = {
   expected: number | null;
   observed: number | null;
   error: number | null;
-  decision: 'correct' | 'missing' | 'false-positive' | 'outside-tolerance';
+  decision: 'correct' | 'missing' | 'false-positive' | 'outside-tolerance' | 'ambiguous';
 };
 
 export interface ReferenceRow {
   lane: string;
   window: string;
   outcome: Exchange['outcome'];
+  ambiguousGroups: string[];
   touch: Probe;
   launch: Probe;
 }
@@ -32,6 +33,7 @@ export interface Quality {
   missing: number;
   extra: number;
   outsideTolerance: number;
+  ambiguous: number;
   measured: number;
   meanError: number | null;
   maxError: number | null;
@@ -86,7 +88,11 @@ function observedFrame(peaks: Peak[], id: string | null): number | null {
   return peak.center;
 }
 
-function compareFrame(expected: number | null, observed: number | null, tolerance: number): Probe {
+function compareFrame(expected: number | null, observed: number | null, tolerance: number,
+                      isAmbiguous: boolean): Probe {
+  if (isAmbiguous && expected !== null && observed === null) {
+    return { expected, observed: null, error: null, decision: 'ambiguous' };
+  }
   if (observed === null || expected === null) {
     const decision = expected === observed ? 'correct' : expected === null ? 'false-positive' : 'missing';
     return { expected, observed, error: null, decision };
@@ -110,6 +116,7 @@ export function checkReferences(analysis: Analysis, refs: Reference[], framesTol
     missing: 0,
     extra: 0,
     outsideTolerance: 0,
+    ambiguous: 0,
     measured: 0,
     meanError: null,
     maxError: null,
@@ -121,12 +128,18 @@ export function checkReferences(analysis: Analysis, refs: Reference[], framesTol
     if (!lane || !exchange) {
       reject(ref.lane + '/' + ref.window,'找不到当前对应窗口');
     }
+    const ambiguousGroups = exchange.ambiguousGroups ?? [];
+    const ambiguousTouch = ambiguousGroups.some(group => group.includes(':touch:'));
+    const ambiguousLaunch = ambiguousGroups.some(group => group.includes(':launch:'));
     const row = {
       lane: ref.lane,
       window: ref.window,
       outcome: exchange.outcome,
-      touch: compareFrame(ref.touch,observedFrame(lane.operators.touch.peaks,exchange.touch),framesTolerance),
-      launch: compareFrame(ref.launch,observedFrame(lane.operators.launch.peaks,exchange.launch),framesTolerance),
+      ambiguousGroups,
+      touch: compareFrame(ref.touch,observedFrame(lane.operators.touch.peaks,exchange.touch),
+        framesTolerance,ambiguousTouch),
+      launch: compareFrame(ref.launch,observedFrame(lane.operators.launch.peaks,exchange.launch),
+        framesTolerance,ambiguousLaunch),
     };
     quality.rows.push(row);
     for (const probe of [row.touch,row.launch]) {
@@ -142,6 +155,9 @@ export function checkReferences(analysis: Analysis, refs: Reference[], framesTol
           break;
         case 'outside-tolerance':
           quality.outsideTolerance++;
+          break;
+        case 'ambiguous':
+          quality.ambiguous++;
           break;
       }
       if (probe.error !== null) {

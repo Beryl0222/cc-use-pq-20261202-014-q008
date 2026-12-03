@@ -2,6 +2,7 @@ import type { Analysis, LaneRun } from './analysis.js';
 import { type Kind, integer, reject, toMillis } from './contracts.js';
 import type { Peak } from './events.js';
 import type { Exchange } from './exchanges.js';
+import type { OverlapGroup } from './overlap.js';
 
 export interface EvidenceView {
   lane: string;
@@ -11,6 +12,7 @@ export interface EvidenceView {
   launch: Peak | null;
   gap: number | null;
   reason: string;
+  ambiguousGroups: string[];
 }
 
 function peakFor(lane: LaneRun, kind: Kind, id: string | null): Peak | null {
@@ -37,6 +39,7 @@ export function evidenceView(analysis: Analysis, laneId?: string): EvidenceView[
     launch:peakFor(lane,'launch',exchange.launch),
     gap:exchange.gapMillis,
     reason:exchange.reason,
+    ambiguousGroups:exchange.ambiguousGroups ?? [],
   })));
 }
 
@@ -99,7 +102,7 @@ function cell(value: string|number|null): string {
 
 export function timelineCsv(analysis: Analysis, lane?: string): string {
   const rows=evidenceView(analysis,lane);
-  const header=['lane','window','outcome','touch_frame','launch_frame','gap_millis','touch_evidence','launch_evidence'];
+  const header=['lane','window','outcome','touch_frame','launch_frame','gap_millis','touch_evidence','launch_evidence','ambiguous_groups'];
   return [header.join(','),...rows.map(row => [
       row.lane,
       row.window,
@@ -109,6 +112,7 @@ export function timelineCsv(analysis: Analysis, lane?: string): string {
       row.gap,
       row.touch?.id ?? null,
       row.launch?.id ?? null,
+      row.ambiguousGroups.length ? row.ambiguousGroups.join('|') : null,
     ].map(cell).join(','))].join('\n')+'\n';
 }
 
@@ -149,5 +153,53 @@ export function nearby(analysis: Analysis, laneId: string, window: string, reach
       supports:p.channels,
       isSelected:p.id===record.touch || p.id===record.launch,
     }));
+}
+
+export interface OverlapViewRow {
+  lane: string;
+  group: string;
+  kind: Kind;
+  startMillis: number;
+  endMillis: number;
+  resolution: OverlapGroup['resolution'];
+  unresolvedReason: OverlapGroup['unresolvedReason'];
+  componentFrames: number[];
+  independentChannels: string[];
+  rmsSingle: number;
+  rmsDouble: number;
+  relativeImprovement: number;
+  insufficientFrames: OverlapGroup['insufficientFrames'];
+  confirmedPeakIds: string[];
+  fitChannels: OverlapGroup['fitChannels'];
+}
+
+export function overlapView(analysis: Analysis, laneId = ''): OverlapViewRow[] {
+  const lanes=laneId ? analysis.lanes.filter(lane=>lane.id===laneId) : analysis.lanes;
+  if (!lanes.length) {
+    reject('lane','报告中不存在该泳道');
+  }
+  return lanes.flatMap(lane => {
+    const groups: OverlapGroup[] = [
+      ...lane.operators.touch.overlaps,
+      ...lane.operators.launch.overlaps,
+    ].sort((a,b)=>a.start-b.start);
+    return groups.map(group => ({
+      lane: lane.id,
+      group: group.id,
+      kind: group.kind,
+      startMillis: toMillis(group.start, analysis.frequency),
+      endMillis: toMillis(group.end, analysis.frequency),
+      resolution: group.resolution,
+      unresolvedReason: group.unresolvedReason,
+      componentFrames: group.components.map(component => component.center),
+      independentChannels: group.independentChannels,
+      rmsSingle: group.rmsSingle,
+      rmsDouble: group.rmsDouble,
+      relativeImprovement: group.relativeImprovement,
+      insufficientFrames: group.insufficientFrames,
+      confirmedPeakIds: group.confirmedPeakIds,
+      fitChannels: group.fitChannels,
+    }));
+  });
 }
 

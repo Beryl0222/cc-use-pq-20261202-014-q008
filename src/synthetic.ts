@@ -106,3 +106,158 @@ export function syntheticMeet(profile: Profile): {capture:Capture; references:Re
   return {capture,references};
 }
 
+// 短间隔叠加场景使用较宽的迟滞门限，使两个相关峰都能进入抑制区，
+// 从而由重叠解析阶段（而不是阈值门限）决定单源、双源或无法拆清。
+export function overlapProfile(): Profile {
+  return parseProfile({
+    id:'relay-overlap',
+    frequency:250,
+    channels:[
+      {id:'pad',gain:0.5,zero:10,validMin:-100,validMax:100},
+      {id:'block',gain:-0.5,zero:10,validMin:-100,validMax:100},
+      {id:'aux',gain:1,zero:-5,validMin:-100,validMax:100},
+    ],
+    templates:{
+      touch:{minCoverage:1,minChannels:2,channels:[
+        {id:'pad',taps:touchWave,weight:1,polarity:1,minEnergy:2},
+        {id:'aux',taps:touchWave,weight:0.5,polarity:1,minEnergy:2},
+      ]},
+      launch:{minCoverage:1,minChannels:2,channels:[
+        {id:'block',taps:launchWave,weight:1,polarity:1,minEnergy:2},
+        {id:'aux',taps:launchWave,weight:0.5,polarity:-1,minEnergy:2},
+      ]},
+    },
+    gates:{
+      touch:{enter:.65,exit:.4,minWidth:1,maxWidth:20,refractory:5},
+      launch:{enter:.65,exit:.4,minWidth:1,maxWidth:20,refractory:5},
+    },
+    timing:{minimumGap:-8,maximumGap:20,preferredGap:12,earlyTolerance:2},
+  });
+}
+
+function addDeterministicNoise(data: ReturnType<typeof groups>, frames: number, amplitude: number, seed: number): void {
+  let state=seed;
+  const random=() => {
+    state=(state*1103515245+12345)&0x7fffffff;
+    return state/0x7fffffff-0.5;
+  };
+  for (const channel of ['pad','block','aux'] as const) {
+    for (let frame=0; frame<frames; frame++) {
+      data[channel][frame]=(data[channel][frame]??0)+random()*amplitude;
+    }
+  }
+}
+
+export type OverlapScenarioId = 'sidelobe' | 'two-events' | 'insufficient' | 'indistinguishable';
+
+export interface OverlapScenario {
+  id: OverlapScenarioId;
+  description: string;
+  lane: string;
+  expectedResolution: 'single' | 'double' | 'unresolved';
+  expectedReason?: 'indistinguishable' | 'truncated';
+  centers: number[];
+  windows: {id:string;start:number;end:number}[];
+  partition: number[];
+}
+
+export const overlapScenarios: OverlapScenario[] = [
+  {
+    id:'sidelobe',
+    description:'单个离台叠加弹性回弹，第二峰只在 block 通道有支持，是同一波形的旁瓣',
+    lane:'lane-sidelobe',
+    expectedResolution:'single',
+    centers:[40,45],
+    windows:[{id:'exchange-1',start:20,end:90}],
+    partition:[0,23,47,71,120],
+  },
+  {
+    id:'two-events',
+    description:'两个真实近间隔离台，两条有效通道都对两个位置有独立支持',
+    lane:'lane-two',
+    expectedResolution:'double',
+    centers:[40,45],
+    windows:[{id:'exchange-1',start:20,end:43},{id:'exchange-2',start:43,end:90}],
+    partition:[0,19,41,67,97,120],
+  },
+  {
+    id:'insufficient',
+    description:'双事件的第二条证据被采集末端切掉，无法判断是单源还是双源',
+    lane:'lane-short',
+    expectedResolution:'unresolved',
+    expectedReason:'truncated',
+    centers:[50,55],
+    windows:[{id:'exchange-1',start:20,end:53},{id:'exchange-2',start:53,end:59}],
+    partition:[0,17,31,46,59],
+  },
+  {
+    id:'indistinguishable',
+    description:'强噪声在抑制区内制造额外极大值，单源与双源解释近乎等效，无法诚实拆分',
+    lane:'lane-blurred',
+    expectedResolution:'unresolved',
+    expectedReason:'indistinguishable',
+    centers:[40,45,50],
+    windows:[{id:'exchange-1',start:20,end:90}],
+    partition:[0,23,47,71,120],
+  },
+];
+
+export function overlapCapture(profile: Profile, scenario: OverlapScenario): Capture {
+  if (scenario.id==='sidelobe') {
+    const frames=120;
+    const data=groups(frames);
+    synthTouch(data,22,1.6);
+    synthLaunch(data,40,1.25);
+    embed(data.block,launchWave,45,-2.0);
+    addDeterministicNoise(data,frames,0.02,11);
+    return parseCapture({
+      meet:{id:'overlap-'+scenario.id,frames,lanes:[
+        {id:scenario.lane,finishWindows:scenario.windows},
+      ]},
+      packets:partition(scenario.lane,data,scenario.partition),
+    },profile);
+  }
+  if (scenario.id==='two-events') {
+    const frames=120;
+    const data=groups(frames);
+    synthTouch(data,22,1.6);
+    synthLaunch(data,40,1.25);
+    synthLaunch(data,45,1.25);
+    addDeterministicNoise(data,frames,0.02,23);
+    return parseCapture({
+      meet:{id:'overlap-'+scenario.id,frames,lanes:[
+        {id:scenario.lane,finishWindows:scenario.windows},
+      ]},
+      packets:partition(scenario.lane,data,scenario.partition),
+    },profile);
+  }
+  if (scenario.id==='insufficient') {
+    const frames=59;
+    const data=groups(frames);
+    synthTouch(data,32,1.6);
+    synthLaunch(data,50,1.25);
+    synthLaunch(data,55,1.25);
+    addDeterministicNoise(data,frames,0.02,31);
+    return parseCapture({
+      meet:{id:'overlap-'+scenario.id,frames,lanes:[
+        {id:scenario.lane,finishWindows:scenario.windows},
+      ]},
+      packets:partition(scenario.lane,data,scenario.partition),
+    },profile);
+  }
+  // indistinguishable: two genuine close launches under strong deterministic
+  // noise that lifts an extra local maximum inside the refractory chain.
+  const frames=120;
+  const data=groups(frames);
+  synthTouch(data,22,1.6);
+  synthLaunch(data,40,1.25);
+  synthLaunch(data,45,1.25);
+  addDeterministicNoise(data,frames,2.2,1);
+  return parseCapture({
+    meet:{id:'overlap-'+scenario.id,frames,lanes:[
+      {id:scenario.lane,finishWindows:scenario.windows},
+    ]},
+    packets:partition(scenario.lane,data,scenario.partition),
+  },profile);
+}
+

@@ -6,23 +6,24 @@ import { analyze, examine, type Options } from './analysis.js';
 import { InputError, type Kind, parseCapture, parseProfile, reject } from './contracts.js';
 import { Journal } from './journal.js';
 import { changedExchanges, checkReferences, readReferences } from './reference.js';
-import { acquisitionHealth, evidenceView, nearby, timelineCsv } from './report.js';
+import { acquisitionHealth, evidenceView, nearby, overlapView, timelineCsv } from './report.js';
 import { readCalibrationPack, perLaneErrors, sweep } from './calibration.js';
 import { operatorDistribution } from './distribution.js';
 import { syntheticMeet, synthProfile } from './synthetic.js';
 
 const commands={
-  analyze:'--profile FILE --capture FILE [--block SIZE --budget BYTES]',
+  analyze:'--profile FILE --capture FILE [--block SIZE --budget BYTES --overlap]',
   inspect:'--profile FILE --capture FILE --lane ID --kind touch|launch --frame N',
   distribution:'--profile FILE --capture FILE --lane ID --kind touch|launch --start N --end N [--bins N]',
-  assess:'--profile FILE --capture FILE --references FILE [--tolerance N]',
+  assess:'--profile FILE --capture FILE --references FILE [--tolerance N --overlap]',
   calibrate:'--pack FILE [--tolerance N]',
-  archive:'--profile FILE --capture FILE --journal FILE --run ID',
+  archive:'--profile FILE --capture FILE --journal FILE --run ID [--overlap]',
   list:'--journal FILE [--meet ID]',
   show:'--journal FILE --run ID [--lane ID]',
   health:'--journal FILE --run ID',
   export:'--journal FILE --run ID [--lane ID]',
   neighbors:'--journal FILE --run ID --lane ID --window ID [--radius N]',
+  overlaps:'--journal FILE --run ID [--lane ID]',
   compare:'--journal FILE --left ID --right ID',
   recover:'--journal FILE',
   demo:'',
@@ -35,13 +36,22 @@ class Arguments {
   private readonly options = new Map<string,string>();
   constructor(raw:string[]) {
     this.command=raw[0] ?? '--help';
-    for (let i=1; i<raw.length; i+=2) {
+    const booleanFlags=new Set(['--overlap']);
+    for (let i=1; i<raw.length; i++) {
       const flag=raw[i];
-      const value=raw[i+1];
-      if (!/^--[a-z]+$/.test(flag) || !value || value.startsWith('--') || this.options.has(flag)) {
+      if (!/^--[a-z]+$/.test(flag) || this.options.has(flag)) {
         reject(flag,'请提供不重复的选项和对应数值');
       }
+      if (booleanFlags.has(flag)) {
+        this.options.set(flag,'on');
+        continue;
+      }
+      const value=raw[i+1];
+      if (!value || value.startsWith('--')) {
+        reject(flag,'缺少该选项');
+      }
       this.options.set(flag,value);
+      i++;
     }
   }
 
@@ -75,6 +85,18 @@ class Arguments {
     return result;
   }
 
+  booleanFlag(flag:string):boolean {
+    if (this.options.has(flag)) {
+      const value=this.options.get(flag);
+      if (value!=='on') {
+        reject(flag,'开关选项无需取值，或使用 on 显式开启');
+      }
+      this.options.delete(flag);
+      return true;
+    }
+    return false;
+  }
+
   done():void {
     if (this.options.size) {
       reject(this.command,'不支持选项 '+[...this.options.keys()].join(', '));
@@ -106,6 +128,7 @@ function options(args:Arguments):Partial<Options> {
   return {
     blockSize:args.optionalInt('--block'),
     maxWindowBytes:args.optionalInt('--budget'),
+    overlapResolution:args.booleanFlag('--overlap') || undefined,
   };
 }
 
@@ -251,6 +274,13 @@ export function run(raw:string[]):unknown {
       const radius=args.optionalInt('--radius',20)!;
       args.done();
       return nearby(journal.get(name),lane,window,radius);
+    }
+    case 'overlaps': {
+      const journal=new Journal(args.take('--journal'));
+      const name=args.take('--run');
+      const lane=args.take('--lane','');
+      args.done();
+      return overlapView(journal.get(name),lane);
     }
     case 'compare': {
       const journal=new Journal(args.take('--journal'));

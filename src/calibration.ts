@@ -40,8 +40,9 @@ function checkProfiles(profiles: Profile[]): void {
 function score(quality:Quality, analysis:Analysis): {cost:number;outOfBand:number} {
   const outOfBand=quality.missing+quality.extra+quality.outsideTolerance;
   const reviews=quality.rows.filter(r=>r.outcome==='review').length;
-  const cost=outOfBand*4+reviews*2+(quality.meanError??0);
-  if (!Number.isFinite(cost) || quality.correct+outOfBand!==quality.rows.length*2) {
+  const cost=outOfBand*4+reviews*2+quality.ambiguous*2+(quality.meanError??0);
+  if (!Number.isFinite(cost) ||
+      quality.correct+outOfBand+quality.ambiguous!==quality.rows.length*2) {
     throw new Error(analysis.profile+' 标注评价不一致');
   }
   return {cost,outOfBand};

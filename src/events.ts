@@ -23,6 +23,11 @@ export interface DetectorMetrics {
   merged: number;
 }
 
+export interface SuppressionRecord {
+  survivor: Peak;
+  suppressed: Peak;
+}
+
 interface OpenPeak {
   start: number;
   center: number;
@@ -57,7 +62,8 @@ export class Detector {
 
   constructor(private readonly lane: string, private readonly kind: Kind,
               private readonly template: Template, private readonly gate: Gate,
-              private readonly output: (peak: Peak) => void) {}
+              private readonly output: (peak: Peak) => void,
+              private readonly suppressionSink: ((record: SuppressionRecord) => void) | null = null) {}
 
   private flush(frame: number): void {
     if (this.pending && frame - this.pending.end >= this.gate.refractory) {
@@ -101,7 +107,12 @@ export class Detector {
     } else {
       // Only the strongest event survives, with its own original evidence.
       // The refractory interval is measured from the surviving event.
-      this.pending = stronger(this.pending, event);
+      // Both sides of the decision are retained when overlap resolution is
+      // enabled, so a later stage can tell sidelobes from independent events.
+      const survivor = stronger(this.pending, event);
+      const loser = survivor === this.pending ? event : this.pending;
+      this.suppressionSink?.({ survivor, suppressed: loser });
+      this.pending = survivor;
       this.metrics.merged++;
     }
   }

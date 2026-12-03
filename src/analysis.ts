@@ -1,12 +1,14 @@
 import { type Capture, type Kind, type Profile, kinds, integer, reject, toMillis } from './contracts.js';
 import { assemble, blocks, hash, type Coverage, type LaneData } from './samples.js';
 import { computeTile, correlate, newCounters, templateRadius, type KernelCounters } from './kernel.js';
-import { Detector, type DetectorMetrics, type Peak } from './events.js';
+import { Detector, type DetectorMetrics, type Peak, type SuppressionRecord } from './events.js';
 import { assignExchanges, type Exchange, type Outcome } from './exchanges.js';
+import { resolveOverlaps, type OverlapGroup } from './overlap.js';
 
 export interface Options {
   blockSize: number;
   maxWindowBytes: number;
+  overlapResolution: boolean;
 }
 
 export interface OperatorRun {
@@ -14,6 +16,7 @@ export interface OperatorRun {
   detector: DetectorMetrics;
   blockCount: number;
   peaks: Peak[];
+  overlaps: OverlapGroup[];
 }
 
 export interface LaneRun {
@@ -44,12 +47,14 @@ export interface Analysis {
 export const defaultOptions: Options = {
   blockSize: 128,
   maxWindowBytes: 8 * 1024 * 1024,
+  overlapResolution: false,
 };
 
 export function readOptions(input: Partial<Options>): Options {
   return {
     blockSize: integer(input.blockSize ?? defaultOptions.blockSize, 'blockSize', 1, 250000),
     maxWindowBytes: integer(input.maxWindowBytes ?? defaultOptions.maxWindowBytes, 'maxWindowBytes', 64, 64 * 1024 * 1024),
+    overlapResolution: input.overlapResolution === undefined ? false : Boolean(input.overlapResolution),
   };
 }
 
@@ -80,12 +85,13 @@ function runOperator(lane: LaneData, kind: Kind, frames: number, profile: Profil
   const blockSize = effectiveBlock(frames, template.channels.length, radius, options);
   const kernel = newCounters();
   const peaks: Peak[] = [];
+  const suppressions: SuppressionRecord[] = [];
   const detector = new Detector(lane.id, kind, template, profile.gates[kind], peak => {
     if (peaks.length >= 20000) {
       reject(lane.id, '事件候选超过本地处理上限');
     }
     peaks.push(peak);
-  });
+  }, options.overlapResolution ? record => suppressions.push(record) : null);
   let blockCount = 0;
   for (const block of blocks(frames, blockSize, radius)) {
     const tile = computeTile(lane, block, template, kernel);
@@ -93,11 +99,38 @@ function runOperator(lane: LaneData, kind: Kind, frames: number, profile: Profil
     blockCount++;
   }
   const detectorStats = detector.finish(frames);
+  const overlaps = options.overlapResolution
+    ? resolveOverlaps(suppressions, lane, profile, kind, frames)
+    : [];
+  if (overlaps.length) {
+    const promoted: Peak[] = [];
+    const known = new Set(peaks.map(peak => peak.id));
+    for (const group of overlaps) {
+      if (group.resolution !== 'double') {
+        continue;
+      }
+      for (const component of group.components) {
+        if (known.has(component.peakId)) {
+          continue;
+        }
+        const suppressed = suppressions
+          .flatMap(record => [record.survivor, record.suppressed])
+          .find(peak => peak.id === component.peakId);
+        if (suppressed) {
+          promoted.push(suppressed);
+          known.add(suppressed.id);
+        }
+      }
+    }
+    peaks.push(...promoted);
+    peaks.sort((a, b) => a.center - b.center || a.id.localeCompare(b.id));
+  }
   return {
     kernel,
     detector: detectorStats,
     blockCount,
     peaks,
+    overlaps,
   };
 }
 
@@ -111,7 +144,7 @@ function emptyCounts(): Analysis['counts'] {
   };
 }
 
-export function semanticResult(lanes: LaneRun[]): object {
+export function semanticResult(lanes: LaneRun[], overlapResolution = false): object {
   return lanes.map(lane => ({
     id: lane.id,
     coverage: lane.coverage,
@@ -119,6 +152,10 @@ export function semanticResult(lanes: LaneRun[]): object {
     unused: lane.unused,
     touch: lane.operators.touch.peaks,
     launch: lane.operators.launch.peaks,
+    ...(overlapResolution ? {
+      touchOverlaps: lane.operators.touch.overlaps,
+      launchOverlaps: lane.operators.launch.overlaps,
+    } : {}),
   }));
 }
 
@@ -133,7 +170,10 @@ export function analyze(capture: Capture, profile: Profile, raw: Partial<Options
       launch: runOperator(lane, 'launch', prepared.frames, profile, options),
     };
     const exchanges = assignExchanges(capture.meet.lanes[index].finishWindows,
-      operators.touch.peaks, operators.launch.peaks, profile);
+      operators.touch.peaks, operators.launch.peaks, profile,
+      options.overlapResolution
+        ? { touch: operators.touch.overlaps, launch: operators.launch.overlaps }
+        : null);
     const assigned = new Set<string>();
     for (const exchange of exchanges) {
       counts[exchange.outcome]++;
@@ -156,7 +196,11 @@ export function analyze(capture: Capture, profile: Profile, raw: Partial<Options
     return { id: lane.id, coverage: lane.coverage, packets: lane.packets, operators, exchanges, unused };
   });
   const profileHash = hash(profile);
-  const analysisHash = hash({ capture: prepared.captureHash, profile: profileHash, result: semanticResult(lanes) });
+  const analysisHash = hash({
+    capture: prepared.captureHash,
+    profile: profileHash,
+    result: semanticResult(lanes, options.overlapResolution),
+  });
   return {
     version: 1,
     meet: capture.meet.id,

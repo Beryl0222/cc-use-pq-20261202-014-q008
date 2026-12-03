@@ -1,6 +1,7 @@
 import type { Interval, Profile, Window } from './contracts.js';
 import { toMillis } from './contracts.js';
 import type { Peak } from './events.js';
+import type { OverlapGroup } from './overlap.js';
 
 export type Outcome = 'matched' | 'early' | 'review' | 'missing-touch' | 'missing-launch';
 
@@ -12,6 +13,12 @@ export interface Exchange {
   gapMillis: number | null;
   outcome: Outcome;
   reason: string;
+  ambiguousGroups?: string[];
+}
+
+export interface OverlapIndex {
+  touch: OverlapGroup[];
+  launch: OverlapGroup[];
 }
 
 interface EvidencePair {
@@ -22,6 +29,23 @@ interface EvidencePair {
 
 function inWindow(peak: Peak, window: Interval): boolean {
   return window.start <= peak.center && peak.center < window.end;
+}
+
+function ambiguousPeakIds(groups: OverlapGroup[] | undefined): Set<string> {
+  const ids = new Set<string>();
+  for (const group of groups ?? []) {
+    if (group.resolution === 'unresolved') {
+      for (const component of group.components) {
+        ids.add(component.peakId);
+      }
+    }
+  }
+  return ids;
+}
+
+function ambiguousInWindow(groups: OverlapGroup[] | undefined, window: Interval): OverlapGroup[] {
+  return (groups ?? []).filter(group => group.resolution === 'unresolved'
+    && group.start < window.end && group.end > window.start);
 }
 
 function lowerBound(peaks: Peak[], value: number): number {
@@ -39,14 +63,20 @@ function lowerBound(peaks: Peak[], value: number): number {
 }
 
 function windowPeers(touches: Peak[], launches: Peak[], window: Window,
-                     timing: Profile['timing']): EvidencePair[] {
+                     timing: Profile['timing'], blocked: Set<string>): EvidencePair[] {
   const pairs: EvidencePair[] = [];
   for (let i = lowerBound(touches, window.start); i < touches.length && inWindow(touches[i], window); i++) {
     const touch = touches[i];
+    if (blocked.has(touch.id)) {
+      continue;
+    }
     const first = Math.max(window.start, touch.center + timing.minimumGap);
     const last = Math.min(window.end - 1, touch.center + timing.maximumGap);
     for (let j = lowerBound(launches, first); j < launches.length && launches[j].center <= last; j++) {
       const launch = launches[j];
+      if (blocked.has(launch.id)) {
+        continue;
+      }
       const clipped = Number(touch.boundary !== 'threshold') + Number(launch.boundary !== 'threshold');
       const distance = Math.abs(launch.center - touch.center - timing.preferredGap);
       pairs.push({
@@ -73,10 +103,13 @@ function choose(options: EvidencePair[]): EvidencePair | null {
   return best;
 }
 
-function bestInWindow(events: Peak[], window: Window): Peak | null {
+function bestInWindow(events: Peak[], window: Window, blocked: Set<string>): Peak | null {
   let best: Peak | null = null;
   for (let i = lowerBound(events, window.start); i < events.length && inWindow(events[i], window); i++) {
     const event = events[i];
+    if (blocked.has(event.id)) {
+      continue;
+    }
     if (!best || event.score > best.score || (event.score === best.score && event.coverage > best.coverage)) {
       best = event;
     }
@@ -84,37 +117,43 @@ function bestInWindow(events: Peak[], window: Window): Peak | null {
   return best;
 }
 
-function unmatched(window: Window, touches: Peak[], launches: Peak[]): Exchange {
-  const touch = bestInWindow(touches, window);
-  const launch = bestInWindow(launches, window);
+function unmatched(window: Window, touches: Peak[], launches: Peak[], blocked: Set<string>,
+                   ambiguousGroups: string[]): Exchange {
+  const touch = bestInWindow(touches, window, blocked);
+  const launch = bestInWindow(launches, window, blocked);
+  const base = { window: window.id, gapFrames: null, gapMillis: null };
+  if (ambiguousGroups.length) {
+    return {
+      ...base,
+      touch: touch?.id ?? null,
+      launch: launch?.id ?? null,
+      outcome: 'review',
+      reason: '短间隔证据无法拆清（可能被采集末端截断或两解释近乎不可区分），不能作为已确知离台用于交接',
+      ambiguousGroups,
+    };
+  }
   if (!touch) {
     return {
-      window: window.id,
+      ...base,
       touch: null,
       launch: launch?.id ?? null,
-      gapFrames: null,
-      gapMillis: null,
       outcome: 'missing-touch',
       reason: '窗口内未检测到触板候选',
     };
   }
   if (!launch) {
     return {
-      window: window.id,
+      ...base,
       touch: touch.id,
       launch: null,
-      gapFrames: null,
-      gapMillis: null,
       outcome: 'missing-launch',
       reason: '窗口内未检测到离台候选',
     };
   }
   return {
-    window: window.id,
+    ...base,
     touch: touch.id,
     launch: launch.id,
-    gapFrames: null,
-    gapMillis: null,
     outcome: 'review',
     reason: '窗口内候选无法在规定间隔内形成可信的交接配对',
   };
@@ -142,14 +181,24 @@ function matched(window: Window, touch: Peak, launch: Peak, profile: Profile): E
   };
 }
 
-export function assignExchanges(windows: Window[], touches: Peak[], launches: Peak[], profile: Profile): Exchange[] {
-  const groups = windows.map(window => windowPeers(touches, launches, window, profile.timing));
+export function assignExchanges(windows: Window[], touches: Peak[], launches: Peak[],
+                                profile: Profile, overlaps: OverlapIndex | null = null): Exchange[] {
+  const blocked = new Set<string>([
+    ...ambiguousPeakIds(overlaps?.touch),
+    ...ambiguousPeakIds(overlaps?.launch),
+  ]);
+  const groups = windows.map(window => windowPeers(touches, launches, window, profile.timing, blocked));
   const selected = groups.map(choose);
   return windows.map((window, index) => {
     const pair = selected[index];
-    return pair
-      ? matched(window, touches[pair.touchIndex], launches[pair.launchIndex], profile)
-      : unmatched(window, touches, launches);
+    if (pair) {
+      return matched(window, touches[pair.touchIndex], launches[pair.launchIndex], profile);
+    }
+    const ambiguousGroups = [
+      ...ambiguousInWindow(overlaps?.touch, window),
+      ...ambiguousInWindow(overlaps?.launch, window),
+    ].map(group => group.id);
+    return unmatched(window, touches, launches, blocked, ambiguousGroups);
   });
 }
 
